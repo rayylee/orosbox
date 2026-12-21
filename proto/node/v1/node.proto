@@ -1,0 +1,207 @@
+syntax = "proto3";
+
+package node.v1;
+
+option go_package = "github.com/orosbox/controlplane/gen/node/v1;nodev1";
+
+// NodeService is the data-plane contract. The control plane talks to one
+// node agent per sandbox node over this service.
+service NodeService {
+  rpc CreateSandbox(CreateSandboxRequest) returns (CreateSandboxResponse);
+  rpc Exec(ExecRequest) returns (ExecResponse);
+  rpc PauseSandbox(PauseSandboxRequest) returns (PauseSandboxResponse);
+  rpc ResumeSandbox(ResumeSandboxRequest) returns (ResumeSandboxResponse);
+  rpc DeleteSandbox(DeleteSandboxRequest) returns (DeleteSandboxResponse);
+  rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
+  rpc WriteFile(WriteFileRequest) returns (WriteFileResponse);
+  rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
+  rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
+  rpc PtyCreate(PtyCreateRequest) returns (PtyCreateResponse);
+  rpc PtyRead(PtyReadRequest) returns (PtyReadResponse);
+  rpc PtyWrite(PtyWriteRequest) returns (PtyWriteResponse);
+  rpc PtyResize(PtyResizeRequest) returns (PtyResizeResponse);
+  rpc PtyClose(PtyCloseRequest) returns (PtyCloseResponse);
+}
+
+message CreateSandboxRequest {
+  string sandbox_id = 1;
+  string template_id = 2;
+  uint32 cpu_millicores = 3;
+  uint64 memory_mb = 4;
+  map<string, string> env = 5;
+  repeated string command = 6;
+  NetworkPolicy network_policy = 7;
+}
+
+message CreateSandboxResponse {
+  bool ok = 1;
+  string error = 2;
+  string sandbox_ip = 3;
+  string proxy_url = 4;
+}
+
+message NetworkPolicy {
+  repeated NetworkRule allow = 1;
+  bool allow_all = 2;
+}
+
+message NetworkRule {
+  // Domain suffix, e.g. "api.example.com". Empty matches any host.
+  string host = 1;
+  // CIDR, e.g. "10.0.0.0/8". Empty matches any address.
+  string cidr = 2;
+  // Destination port. 0 matches any port.
+  uint32 port = 3;
+}
+
+message ExecRequest {
+  string sandbox_id = 1;
+  repeated string command = 2;
+  uint32 timeout_ms = 3;
+}
+
+message ExecResponse {
+  int32 exit_code = 1;
+  string stdout = 2;
+  string stderr = 3;
+  string error = 4;
+}
+
+message PauseSandboxRequest {
+  string sandbox_id = 1;
+}
+
+message PauseSandboxResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message ResumeSandboxRequest {
+  string sandbox_id = 1;
+}
+
+message ResumeSandboxResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message DeleteSandboxRequest {
+  string sandbox_id = 1;
+}
+
+message DeleteSandboxResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message ReadFileRequest {
+  string sandbox_id = 1;
+  string path = 2;
+}
+
+message ReadFileResponse {
+  bool ok = 1;
+  string error = 2;
+  bytes content = 3;
+}
+
+message WriteFileRequest {
+  string sandbox_id = 1;
+  string path = 2;
+  bytes content = 3;
+  uint32 mode = 4;
+}
+
+message WriteFileResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message ListFilesRequest {
+  string sandbox_id = 1;
+  string path = 2;
+  bool recursive = 3;
+}
+
+message FileEntry {
+  string path = 1;
+  bool is_dir = 2;
+  uint64 size = 3;
+}
+
+message ListFilesResponse {
+  bool ok = 1;
+  string error = 2;
+  repeated FileEntry entries = 3;
+}
+
+message DeleteFileRequest {
+  string sandbox_id = 1;
+  string path = 2;
+  bool recursive = 3;
+}
+
+message DeleteFileResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message PtyCreateRequest {
+  string sandbox_id = 1;
+  repeated string command = 2;
+  uint32 rows = 3;
+  uint32 cols = 4;
+}
+
+message PtyCreateResponse {
+  bool ok = 1;
+  string error = 2;
+  string pty_id = 3;
+}
+
+message PtyReadRequest {
+  string sandbox_id = 1;
+  string pty_id = 2;
+  uint32 timeout_ms = 3;
+}
+
+message PtyReadResponse {
+  bool ok = 1;
+  string error = 2;
+  bytes data = 3;
+  bool closed = 4;
+  int32 exit_code = 5;
+}
+
+message PtyWriteRequest {
+  string sandbox_id = 1;
+  string pty_id = 2;
+  bytes data = 3;
+}
+
+message PtyWriteResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message PtyResizeRequest {
+  string sandbox_id = 1;
+  string pty_id = 2;
+  uint32 rows = 3;
+  uint32 cols = 4;
+}
+
+message PtyResizeResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message PtyCloseRequest {
+  string sandbox_id = 1;
+  string pty_id = 2;
+}
+
+message PtyCloseResponse {
+  bool ok = 1;
+  string error = 2;
+}

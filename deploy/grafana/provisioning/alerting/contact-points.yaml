@@ -1,0 +1,13 @@
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: orosbox-webhook
+    receivers:
+      - uid: orosbox-webhook
+        type: webhook
+        # Point this at your Slack/PagerDuty/Teams incoming webhook, or
+        # replace it with an email/Slack receiver in production.
+        settings:
+          url: http://host.docker.internal:9099/orosbox-alerts
+          httpMethod: POST

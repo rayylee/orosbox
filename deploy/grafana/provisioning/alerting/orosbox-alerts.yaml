@@ -1,0 +1,196 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: orosbox
+    folder: Orosbox
+    interval: 1m
+    rules:
+      - uid: orosbox-http-5xx-ratio
+        title: Orosbox HTTP 5xx ratio
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: sum(rate(orosbox_http_requests_total{status=~"5.."}[5m]))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: sum(rate(orosbox_http_requests_total[5m]))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: B
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              editorMode: code
+              expression: "$A / $B > 0.05"
+              instant: true
+              intervalMs: 1000
+              range: false
+              refId: C
+              type: math
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: "Orosbox HTTP 5xx ratio has been above 5% for 5 minutes"
+        labels:
+          service: orosbox
+          severity: critical
+
+      - uid: orosbox-http-p99-latency
+        title: Orosbox HTTP p99 latency
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: histogram_quantile(0.99, sum by (le) (rate(orosbox_http_request_duration_seconds_bucket[5m])))
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              editorMode: code
+              expression: "$A > 5"
+              instant: true
+              intervalMs: 1000
+              range: false
+              refId: C
+              type: math
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: "Orosbox HTTP p99 latency has been above 5s for 5 minutes"
+        labels:
+          service: orosbox
+          severity: warning
+
+      - uid: orosbox-no-healthy-nodes
+        title: Orosbox has no healthy nodes
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: orosbox_healthy_nodes == 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+        noDataState: Alerting
+        execErrState: Error
+        for: 2m
+        annotations:
+          summary: "No Orosbox node has sent a heartbeat for 2 minutes"
+        labels:
+          service: orosbox
+          severity: critical
+
+      - uid: orosbox-webhook-failures
+        title: Orosbox webhook delivery failures
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: sum(rate(orosbox_webhook_deliveries_total{result="failure"}[5m])) > 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: "Orosbox webhook deliveries are failing"
+        labels:
+          service: orosbox
+          severity: warning
+
+      - uid: orosbox-placement-failures
+        title: Orosbox placement failures
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: sum(rate(orosbox_placement_failures_total[5m])) > 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: "Orosbox sandbox placement is failing (no capacity or no node)"
+        labels:
+          service: orosbox
+          severity: warning
+
+      - uid: orosbox-reconcile-cleanup
+        title: Orosbox reconcile is cleaning sandboxes
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: prometheus
+            model:
+              editorMode: code
+              expr: rate(orosbox_reconcile_cleaned_sandboxes_total[5m]) > 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        annotations:
+          summary: "Orosbox reconcile removed sandboxes that nodes stopped reporting"
+        labels:
+          service: orosbox
+          severity: warning

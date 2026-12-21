@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+package registry.v1;
+
+option go_package = "github.com/orosbox/controlplane/gen/registry/v1;registryv1";
+
+// NodeRegistry is the hub-and-spoke node-view contract. Every node agent
+// registers once and then heartbeats; the control plane schedules from the
+// resulting shared view instead of polling every node from every API replica.
+service NodeRegistry {
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+}
+
+message RegisterRequest {
+  string node_id = 1;
+  string address = 2;
+  NodeCapacity capacity = 3;
+  map<string, string> labels = 4;
+  repeated string templates = 5;
+}
+
+message RegisterResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message HeartbeatRequest {
+  string node_id = 1;
+  NodeStatus status = 2;
+  NodeCapacity capacity = 3;
+  NodeAllocatable allocatable = 4;
+  uint64 sandboxes_running = 5;
+  uint64 in_flight_creates = 6;
+  repeated string templates = 7;
+  string address = 8;
+  repeated string sandbox_ids = 9;
+  bool reports_sandbox_ids = 10;
+  // Sandbox IDs whose init process has exited, mapped to the exit code.
+  map<string, int32> exited_sandboxes = 11;
+}
+
+message HeartbeatResponse {
+  bool accepted = 1;
+  string error = 2;
+}
+
+enum NodeStatus {
+  NODE_STATUS_UNSPECIFIED = 0;
+  NODE_STATUS_HEALTHY = 1;
+  NODE_STATUS_DRAINING = 2;
+  NODE_STATUS_NOT_READY = 3;
+  NODE_STATUS_UNHEALTHY = 4;
+}
+
+message NodeCapacity {
+  uint32 cpu_millicores = 1;
+  uint64 memory_mb = 2;
+  uint32 max_sandboxes = 3;
+  uint32 max_concurrent_creates = 4;
+}
+
+message NodeAllocatable {
+  uint32 cpu_millicores = 1;
+  uint64 memory_mb = 2;
+  uint32 sandboxes = 3;
+  uint32 concurrent_creates = 4;
+}
