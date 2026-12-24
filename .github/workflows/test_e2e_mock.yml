@@ -1,0 +1,37 @@
+name: "Test e2e (mock runtime)"
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e-mock:
+    # Pinned so the kernel (KVM, vhost_vsock, runsc) does not move under us;
+    # bump when GitHub deprecates this image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Scripts that only need the control plane + node agent on the mock
+        # runtime: no privileges, no external services.
+        target: ['e2e', 'e2e-sdk-python', 'e2e-observability']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/toolchain
+      - name: Run make ${{ matrix.target }}
+        run: make ${{ matrix.target }}
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}-logs
+          path: /tmp/orosbox-*.log

@@ -1,0 +1,25 @@
+name: "Test unit"
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  make-test:
+    # Pinned so the kernel (KVM, vhost_vsock, runsc) does not move under us;
+    # bump when GitHub deprecates this image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/toolchain
+      - name: Run unit tests (Go, nodeagent, envd, Python SDK)
+        run: make test

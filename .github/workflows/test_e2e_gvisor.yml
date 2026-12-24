@@ -1,0 +1,59 @@
+name: "Test e2e (gVisor runtime)"
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e-gvisor:
+    # Pinned so the kernel (KVM, vhost_vsock, runsc) does not move under us;
+    # bump when GitHub deprecates this image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every script that boots real runsc sandboxes. Each one downloads
+        # runsc itself; the ones touching state also need Redis/PostgreSQL.
+        target:
+          - 'e2e-gvisor'
+          - 'e2e-files'
+          - 'e2e-pty'
+          - 'e2e-sdk-typescript'
+          - 'e2e-pause'
+          - 'e2e-secrets'
+          - 'e2e-lifecycle'
+          - 'e2e-state'
+          - 'e2e-tracing'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/toolchain
+      - name: Check prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Per-sandbox netns/veth need CAP_NET_ADMIN; the Alpine template
+          # build chroots; both are covered by running as root below.
+          command -v nsenter
+          command -v mkfs.ext4
+      - name: Install Redis and PostgreSQL
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server postgresql
+      - name: Run make ${{ matrix.target }}
+        run: sudo env PATH="$PATH" HOME="$HOME" make ${{ matrix.target }}
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}-logs
+          path: /tmp/orosbox-*.log

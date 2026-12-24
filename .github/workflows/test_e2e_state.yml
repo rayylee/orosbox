@@ -1,0 +1,43 @@
+name: "Test e2e (Redis + PostgreSQL)"
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e-state:
+    # Pinned so the kernel (KVM, vhost_vsock, runsc) does not move under us;
+    # bump when GitHub deprecates this image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Mock runtime plus the shared state stores. The scripts start their
+        # own redis-server and call scripts/ensure-postgres.sh.
+        target: ['e2e-auth', 'e2e-quota', 'e2e-reservation', 'e2e-reconcile']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/toolchain
+      - name: Install Redis and PostgreSQL
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server postgresql
+      - name: Run make ${{ matrix.target }}
+        # The scripts create the orosbox role with `su postgres`, which needs root.
+        run: sudo env PATH="$PATH" HOME="$HOME" make ${{ matrix.target }}
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}-logs
+          path: /tmp/orosbox-*.log

@@ -1,0 +1,43 @@
+name: "Test e2e (Firecracker runtime)"
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e-firecracker:
+    # Pinned so the kernel (KVM, vhost_vsock, runsc) does not move under us;
+    # bump when GitHub deprecates this image.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/toolchain
+      - name: Check KVM and vhost-vsock prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          # The exec channel is virtio-vsock; the host side needs vhost_vsock,
+          # which GitHub runners ship as a module but do not load by default.
+          sudo modprobe vhost_vsock
+          test -c /dev/vhost-vsock
+          sudo chmod 666 /dev/kvm /dev/vhost-vsock
+          ls -l /dev/kvm /dev/vhost-vsock
+          command -v mkfs.ext4
+      - name: Run make e2e-firecracker
+        run: sudo env PATH="$PATH" HOME="$HOME" make e2e-firecracker
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-firecracker-logs
+          path: /tmp/orosbox-*.log

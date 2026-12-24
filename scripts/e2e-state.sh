@@ -45,15 +45,7 @@ fi
 redis-cli -p "$REDIS_PORT" ping
 
 echo "== ensure postgres =="
-if ! pg_isready -h "$PGHOST" -p 5432 >/dev/null 2>&1; then
-  pg_ctlcluster 16 main start || true
-fi
-if ! su postgres -c "psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='orosbox'\"" | grep -q 1; then
-  su postgres -c "psql -c \"CREATE USER orosbox WITH PASSWORD 'orosbox';\""
-fi
-if ! su postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='orosbox'\"" | grep -q 1; then
-  su postgres -c "createdb -O orosbox orosbox"
-fi
+./scripts/ensure-postgres.sh
 PGPASSWORD="$PGPASSWORD" psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" >/dev/null <<'SQL'
 CREATE TABLE IF NOT EXISTS templates (
     id          TEXT PRIMARY KEY,
