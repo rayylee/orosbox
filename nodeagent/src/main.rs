@@ -1,5 +1,6 @@
 mod admission;
 mod egress;
+mod firecracker;
 mod gvisor;
 mod pb;
 mod pty;
@@ -47,7 +48,7 @@ struct Args {
     #[arg(long, value_delimiter = ',')]
     templates: Vec<String>,
 
-    /// Runtime adapter: mock (default, safe), host (development only), or gvisor.
+    /// Runtime adapter: mock (default, safe), host (development only), gvisor, or firecracker.
     #[arg(long, default_value = "mock")]
     runtime: String,
 
@@ -55,11 +56,19 @@ struct Args {
     #[arg(long, default_value = "runsc")]
     runsc_path: String,
 
-    /// Directory containing templates/<id>/rootfs.
+    /// Path to the firecracker binary (used by --runtime firecracker).
+    #[arg(long, default_value = "firecracker")]
+    firecracker_bin: String,
+
+    /// Path to the uncompressed guest kernel (vmlinux) for --runtime firecracker.
+    #[arg(long, default_value = "bin/vmlinux-6.1")]
+    kernel_path: String,
+
+    /// Directory containing templates/<id>/rootfs (gVisor) or templates/<id>/rootfs.ext4 (firecracker).
     #[arg(long, default_value = "templates")]
     template_dir: String,
 
-    /// Directory for per-sandbox bundles and runsc state.
+    /// Directory for per-sandbox bundles and runtime state.
     #[arg(long, default_value = "/tmp/orosbox/sandboxes")]
     state_dir: String,
 
@@ -87,20 +96,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     }
 
-    // For gVisor, prefer the templates actually present on disk. The CLI list
-    // remains a fallback for mock/host and for hosts without a template dir.
-    let templates = if args.runtime == "gvisor" {
-        let scanned = gvisor::GVisorAdapter::scan_templates(Path::new(&args.template_dir));
-        if scanned.is_empty() {
-            args.templates.clone()
-        } else {
-            scanned
+    // For real runtimes, prefer the templates actually present on disk. The
+    // CLI list remains a fallback for mock/host and for hosts without a
+    // template dir.
+    let templates = match args.runtime.as_str() {
+        "gvisor" => {
+            let scanned = gvisor::GVisorAdapter::scan_templates(Path::new(&args.template_dir));
+            if scanned.is_empty() {
+                args.templates.clone()
+            } else {
+                scanned
+            }
         }
-    } else {
-        args.templates.clone()
+        "firecracker" => {
+            let scanned = firecracker::FirecrackerAdapter::scan_templates(Path::new(&args.template_dir));
+            if scanned.is_empty() {
+                args.templates.clone()
+            } else {
+                scanned
+            }
+        }
+        _ => args.templates.clone(),
     };
 
     let runtime: Arc<dyn runtime::RuntimeAdapter> = match args.runtime.as_str() {
+        "firecracker" => {
+            let adapter = firecracker::FirecrackerAdapter::new(
+                PathBuf::from(&args.firecracker_bin),
+                PathBuf::from(&args.kernel_path),
+                PathBuf::from(&args.template_dir),
+                PathBuf::from(&args.state_dir),
+            )
+            .unwrap_or_else(|err| {
+                eprintln!("failed to initialize firecracker adapter: {err}");
+                std::process::exit(1);
+            });
+            tracing::info!(
+                firecracker = %args.firecracker_bin,
+                kernel = %args.kernel_path,
+                template_dir = %args.template_dir,
+                state_dir = %args.state_dir,
+                templates = ?templates,
+                "Firecracker runtime enabled"
+            );
+            Arc::new(adapter)
+        }
         "gvisor" => {
             let overlay_mode =
                 gvisor::OverlayMode::parse(&args.overlay_mode).unwrap_or_else(|err| {

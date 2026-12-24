@@ -1,9 +1,13 @@
-.PHONY: proto build test e2e e2e-gvisor e2e-state e2e-reservation e2e-reconcile e2e-auth e2e-pause e2e-sdk-python e2e-sdk-typescript e2e-lifecycle e2e-tracing e2e-secrets e2e-quota e2e-observability e2e-files e2e-pty run-controlplane run-nodeagent clean
+.PHONY: proto build test e2e e2e-gvisor e2e-firecracker e2e-state e2e-reservation e2e-reconcile e2e-auth e2e-pause e2e-sdk-python e2e-sdk-typescript e2e-lifecycle e2e-tracing e2e-secrets e2e-quota e2e-observability e2e-files e2e-pty run-controlplane run-nodeagent clean
 
 GO ?= go
 CARGO ?= cargo
 GOBIN := $(shell $(GO) env GOPATH)/bin
 export PATH := $(GOBIN):$(PATH)
+
+# Build envd for the guest as a static binary (x86_64-unknown-linux-musl).
+ENVD_TARGET ?= x86_64-unknown-linux-musl
+ENVD_BIN := envd/target/$(ENVD_TARGET)/release/envd
 
 proto:
 	protoc \
@@ -16,9 +20,16 @@ build: proto
 	cd controlplane && $(GO) build ./...
 	cd nodeagent && $(CARGO) build
 
+envd:
+	cd envd && $(CARGO) build --release --target $(ENVD_TARGET)
+
+template-ext4: envd
+	./scripts/build-template-ext4.sh alpine
+
 test: build
 	cd controlplane && $(GO) test ./...
 	cd nodeagent && $(CARGO) test
+	cd envd && $(CARGO) test
 	cd sdk/python && python3 -m unittest discover -s tests
 
 e2e: build
@@ -26,6 +37,9 @@ e2e: build
 
 e2e-gvisor: build
 	./scripts/e2e-gvisor.sh
+
+e2e-firecracker: build
+	./scripts/e2e-firecracker.sh
 
 e2e-state: build
 	./scripts/e2e-state.sh

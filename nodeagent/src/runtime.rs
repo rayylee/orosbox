@@ -86,6 +86,22 @@ pub(crate) fn validate_path(path: &str) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+/// validate_id rejects anything that could escape a path built from an id.
+pub(crate) fn validate_id(id: &str) -> Result<(), RuntimeError> {
+    let valid = !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.');
+    if valid {
+        Ok(())
+    } else {
+        Err(RuntimeError::Internal(format!("invalid id: {id:?}")))
+    }
+}
+
 #[async_trait]
 pub trait RuntimeAdapter: Send + Sync {
     async fn create(&self, req: CreateRequest) -> Result<CreateResponse, RuntimeError>;

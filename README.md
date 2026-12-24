@@ -54,12 +54,15 @@ orosbox/
 │   ├── cmd/client-proxy/
 │   └── internal/{api,scheduler,noderegistry,store,postgres,nodeclient}/
 ├── nodeagent/             # Rust: admission, runtime adapter, gRPC service
+├── envd/                  # Rust: in-guest PID 1 daemon for Firecracker (exec over vsock)
 ├── sdk/
 │   ├── python/            # zero-dependency Python SDK
 │   └── typescript/        # zero-dependency TypeScript SDK (Node 18+)
 ├── scripts/
 │   ├── e2e.sh             # mock end-to-end
 │   ├── e2e-gvisor.sh      # gVisor + egress + overlay
+│   ├── e2e-firecracker.sh # Firecracker microVM + envd over vsock (FC-1)
+│   ├── install-firecracker.sh / fetch-firecracker-kernel.sh / build-template-ext4.sh
 │   ├── e2e-state.sh       # Redis + Postgres + routing + client-proxy
 │   ├── e2e-reservation.sh # idempotency + team quota + concurrent create
 │   ├── e2e-reconcile.sh   # orphan routing + missing node/sandbox cleanup
@@ -178,6 +181,7 @@ cargo run -- \
 |---|---|---|---|---|
 | Mock | `--runtime mock` | none | no | Default; safe for CI and demos |
 | gVisor | `--runtime gvisor` | user-space kernel + per-sandbox netns | no | Rootless, egress proxy, shared template + overlay2 |
+| Firecracker | `--runtime firecracker` | microVM (independent kernel) | yes | envd over virtio-vsock, per-sandbox rootfs image, pause/resume (FC-1) |
 | Host | `--runtime host` | none | no | Development only; runs commands on the host |
 | Firecracker/libkrun | planned | microVM | yes | Strong isolation, snapshot resume |
 
@@ -194,6 +198,25 @@ The template rootfs is shared read-only and every sandbox gets its own
 writable overlay (`--overlay2=root:memory` by default), so no per-sandbox
 rootfs copy is made. Use `--overlay-mode dir` for a directory-backed upper
 layer or `--overlay-mode none` to fall back to copying the rootfs.
+
+### Firecracker runtime (FC-1)
+
+`--runtime firecracker` boots a real microVM per sandbox (needs `/dev/kvm`,
+Firecracker >= 1.16.2, `mkfs.ext4`). Commands run through `envd`, a static
+PID 1 daemon inside the guest that listens on virtio-vsock; the node agent
+connects over Firecracker's vsock UDS. FC-1 covers create / exec / pause /
+resume / delete with loopback-only networking; files, PTY and egress arrive
+with FC-2. Design: [`docs/exec-envd.md`](docs/exec-envd.md).
+
+```bash
+make e2e-firecracker
+```
+
+The e2e installs Firecracker v1.16.2 and the guest kernel into `bin/`, builds
+`envd` for musl, packs the Alpine template into an ext4 image, and asserts
+guest kernel, PID 1 = envd, exec output/exit codes, timeout cancellation,
+pause/resume, rootfs isolation and cleanup. A create (boot to envd ready)
+takes about 0.7 s on a KVM host.
 
 ## HTTP API
 
@@ -818,6 +841,7 @@ with backoff.
 - [x] Client proxy with Host-based routing (`<id>.sandbox.local`)
 - [x] Rust node agent: admission control, sandbox state, gRPC service, heartbeat loop
 - [x] gVisor runtime adapter (rootless, no KVM, OCI rootfs, real exec)
+- [x] Firecracker runtime FC-1 (microVM, envd over virtio-vsock, create/exec/pause/resume/delete)
 - [x] Shared template rootfs + per-sandbox overlay (`runsc --overlay2`)
 - [x] Per-sandbox egress proxy with domain/CIDR/port allowlist
 - [x] End-to-end create/exec/delete under mock and gVisor

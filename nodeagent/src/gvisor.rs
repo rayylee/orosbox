@@ -12,7 +12,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::egress::{EgressHandle, EgressManager};
 use crate::pty::PtyManager;
 use crate::runtime::{
-    validate_path, CreateRequest, CreateResponse, ExecResult, FileEntry, PtyReadResult,
+    validate_id, validate_path, CreateRequest, CreateResponse, ExecResult, FileEntry, PtyReadResult,
     RuntimeAdapter, RuntimeError,
 };
 
@@ -621,21 +621,6 @@ impl RuntimeAdapter for GVisorAdapter {
         // already gone), so a failed delete can be retried.
         let _ = std::fs::remove_dir_all(self.bundle_dir(sandbox_id));
         Ok(())
-    }
-}
-
-fn validate_id(id: &str) -> Result<(), RuntimeError> {
-    let valid = !id.is_empty()
-        && id != "."
-        && id != ".."
-        && id.len() <= 64
-        && id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.');
-    if valid {
-        Ok(())
-    } else {
-        Err(RuntimeError::Internal(format!("invalid id: {id:?}")))
     }
 }
 

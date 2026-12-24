@@ -293,6 +293,10 @@ Go stubs 在 `controlplane/gen`；Rust 由 `build.rs` + tonic-build 生成到 `O
 - 沙箱内守护进程：exec、文件读写、PTY、健康检查。
 - 通过 vsock/localhost 与 node agent 通信。
 - 启动时 `/init` 注入 env、token、CPU 数。
+- Firecracker 路径的详细设计（virtio-vsock 通道、帧协议、Init/Exec 语义、
+  `FirecrackerAdapter` 进程模型、切片计划）见 [`docs/exec-envd.md`](exec-envd.md)。
+  FC-1 已实现 envd 的 Init/Exec/Ping 与 create/exec/pause/resume/delete，
+  用 `make e2e-firecracker` 验收。
 
 ---
 
@@ -620,7 +624,7 @@ templateBonus = hasLocalTemplate ? -0.1 : 0
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | M0 | MVP：Go 控制面 + Rust 数据面 + best-of-K + 心跳 + e2e | ✅ 已完成 |
-| M1 | Runtime adapter：gVisor ✅ / egress 代理 ✅ / Firecracker ⏳ | 部分完成 |
+| M1 | Runtime adapter：gVisor ✅ / egress 代理 ✅ / Firecracker FC-1 ✅（网络、快照 ⏳） | 部分完成 |
 | M2 | Redis/Postgres 状态、routing、client-proxy | ✅ |
 | M3 | Pause/resume/fork、快照存储 | 计划 |
 | M4 | Auth/team/配额/网络策略/secrets | 计划 |
@@ -633,8 +637,9 @@ templateBonus = hasLocalTemplate ? -0.1 : 0
 #### M1：Runtime Adapter
 
 > 状态：M1a gVisor adapter 已完成（rootless、`--network=none`、OCI rootfs、
-> exec/pause/resume/delete、e2e 通过）。M1b Firecracker/libkrun adapter
-> 需要 KVM 主机，尚未实现。
+> exec/pause/resume/delete、e2e 通过）。M1b Firecracker adapter 的 FC-1
+> 切片已完成（envd over vsock、create/exec/pause/resume/delete，见
+> `docs/exec-envd.md`）；网络、files/PTY、快照仍在后续切片。
 
 - [x] gVisor `runsc` 生命周期（run -detach / exec / pause / resume / delete）。
 - [x] OCI bundle 生成（rootfs、/proc、/dev、/sys、/tmp）。
@@ -645,11 +650,13 @@ templateBonus = hasLocalTemplate ? -0.1 : 0
 - [x] 允许/拒绝/直连 egress e2e。
 - [x] 共享只读模板 + `runsc --overlay2`（memory/dir/none）。
 - [x] 两个沙箱 overlay 隔离 + 模板不被修改的 e2e。
-- [ ] Firecracker 进程管理（启动/停止/快照/resume）。
+- [x] Firecracker FC-1：envd（PID 1，virtio-vsock，Init/Exec/Ping）+ adapter
+      create/exec/pause/resume/delete + `make e2e-firecracker`。
+- [ ] Firecracker 进程管理（快照/resume，FC-3）。
+- [ ] envd `/init` 集成（files/PTY，FC-2）。
+- [ ] 网络 slot/netns/tap（FC-2）。
 - [ ] uffd 惰性内存加载。
-- [ ] NBD/overlayfs COW rootfs。
-- [ ] envd `/init` 集成。
-- [ ] 网络 slot/netns/tap。
+- [ ] NBD/vhost-user COW rootfs。
 - [ ] 准入错误码对齐。
 - 验收：单节点 create/exec/delete 通过；create p99 < 1s；快照 resume 成功率 > 99%。
 

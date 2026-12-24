@@ -3,6 +3,7 @@ controlplane/bin/
 
 # Rust
 nodeagent/target/
+envd/target/
 
 # Local toolchain and templates
 bin/
