@@ -7,7 +7,7 @@ runs:
   using: composite
   steps:
     - name: Set up Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v7
       with:
         go-version: "1.27"
         cache: true
@@ -23,8 +23,8 @@ runs:
       with:
         cache-on-failure: true
         workspaces: |
-          nodeagent -> nodeagent/target
-          envd -> envd/target
+          nodeagent -> target
+          envd -> target
 
     - name: Install protoc
       shell: bash

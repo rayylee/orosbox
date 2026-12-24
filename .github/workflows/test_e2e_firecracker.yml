@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/toolchain
       - name: Check KVM and vhost-vsock prerequisites
         shell: bash
@@ -35,9 +35,18 @@ jobs:
           command -v mkfs.ext4
       - name: Run make e2e-firecracker
         run: sudo env PATH="$PATH" HOME="$HOME" make e2e-firecracker
+      - name: Give build caches back to the runner user
+        # The e2e ran as root and left root-owned files in ~/.cargo, the Go
+        # cache and the cargo target dirs; the cache save step runs as the
+        # runner user and fails with "Permission denied" otherwise.
+        if: always()
+        run: |
+          for path in "$HOME/.cargo" "$HOME/.cache/go-build" "$HOME/go" nodeagent/target envd/target; do
+            if [ -e "$path" ]; then sudo chown -R "$(id -u):$(id -g)" "$path"; fi
+          done
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-firecracker-logs
           path: /tmp/orosbox-*.log

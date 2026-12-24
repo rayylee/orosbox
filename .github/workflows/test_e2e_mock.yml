@@ -25,13 +25,13 @@ jobs:
         # runtime: no privileges, no external services.
         target: ['e2e', 'e2e-sdk-python', 'e2e-observability']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/toolchain
       - name: Run make ${{ matrix.target }}
         run: make ${{ matrix.target }}
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}-logs
           path: /tmp/orosbox-*.log
