@@ -68,6 +68,16 @@ for _ in $(seq 1 50); do
   curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1 && break
   sleep 0.2
 done
+
+echo "== create teams =="
+# secrets.team_id references teams(id), so the teams must exist first; the
+# admin API is open when auth mode is none.
+for team in team-a team-b; do
+  curl -fsS -X POST http://127.0.0.1:18080/v1/admin/teams \
+    -H 'Content-Type: application/json' \
+    -d "{\"id\":\"$team\",\"name\":\"$team\"}" -o /dev/null -w "$team HTTP %{http_code}\n"
+done
+
 echo "== wait for node + template =="
 for _ in $(seq 1 50); do
   curl -fsS http://127.0.0.1:18080/v1/nodes 2>/dev/null | grep -q '"alpine"' && break

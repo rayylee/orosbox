@@ -66,6 +66,12 @@ TRUNCATE audit_events;
 DELETE FROM templates;
 SQL
 
+echo "== install runsc =="
+./scripts/install-runsc.sh
+
+echo "== fetch alpine template =="
+./scripts/fetch-template.sh
+
 echo "== build =="
 (cd controlplane && mkdir -p bin && \
   go build -o bin/controlplane ./cmd/controlplane && \
