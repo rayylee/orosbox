@@ -637,9 +637,9 @@ templateBonus = hasLocalTemplate ? -0.1 : 0
 #### M1：Runtime Adapter
 
 > 状态：M1a gVisor adapter 已完成（rootless、`--network=none`、OCI rootfs、
-> exec/pause/resume/delete、e2e 通过）。M1b Firecracker adapter 的 FC-1
-> 切片已完成（envd over vsock、create/exec/pause/resume/delete，见
-> `docs/exec-envd.md`）；网络、files/PTY、快照仍在后续切片。
+> exec/pause/resume/delete、e2e 通过）。M1b Firecracker adapter 的 FC-1 和
+> FC-2 切片已完成（envd over vsock、create/exec/pause/resume/delete、
+> netns + tap + egress、files、PTY，见 `docs/exec-envd.md`）；快照留在 FC-3。
 
 - [x] gVisor `runsc` 生命周期（run -detach / exec / pause / resume / delete）。
 - [x] OCI bundle 生成（rootfs、/proc、/dev、/sys、/tmp）。
@@ -652,9 +652,9 @@ templateBonus = hasLocalTemplate ? -0.1 : 0
 - [x] 两个沙箱 overlay 隔离 + 模板不被修改的 e2e。
 - [x] Firecracker FC-1：envd（PID 1，virtio-vsock，Init/Exec/Ping）+ adapter
       create/exec/pause/resume/delete + `make e2e-firecracker`。
+- [x] Firecracker FC-2：复用 netns + veth + egress 代理，tap 接入 microVM；
+      envd files / PTY；pause 后数据保留；exited 上报。
 - [ ] Firecracker 进程管理（快照/resume，FC-3）。
-- [ ] envd `/init` 集成（files/PTY，FC-2）。
-- [ ] 网络 slot/netns/tap（FC-2）。
 - [ ] uffd 惰性内存加载。
 - [ ] NBD/vhost-user COW rootfs。
 - [ ] 准入错误码对齐。

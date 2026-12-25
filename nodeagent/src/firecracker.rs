@@ -1,33 +1,39 @@
-//! FirecrackerAdapter: one `firecracker` process per sandbox, a per-sandbox
-//! rootfs image derived from the shared template, and exec over virtio-vsock
-//! to `envd` inside the guest (see `docs/exec-envd.md`).
+//! FirecrackerAdapter: one `firecracker` process per sandbox inside the
+//! sandbox's own netns, a per-sandbox rootfs image derived from the shared
+//! template, and exec / files / PTY over virtio-vsock to `envd` inside the
+//! guest (see `docs/exec-envd.md`).
 //!
-//! FC-1 scope: create / exec / pause / resume / delete / wait_exit with no
-//! guest network (loopback only). Files and PTY arrive with FC-2.
+//! Networking reuses the gVisor path's per-sandbox netns + veth + egress proxy
+//! (`egress.rs`); `attach_tap` adds a tap the microVM boots with, so the guest
+//! sits on the same 10.200.<n>.0/24 as a gVisor sandbox would.
 //!
 //! Firecracker 1.x only boots raw disk images, so the per-sandbox rootfs is a
 //! sparse copy of the template ext4 (`cp --sparse=always --reflink=auto`).
 //! A vhost-user/NBD copy-on-write backend is the FC-4 replacement.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use serde::{de::DeserializeOwned, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify};
 
+use crate::egress::{EgressHandle, EgressManager};
 use crate::runtime::{
     validate_id, validate_path, CreateRequest, CreateResponse, ExecResult, FileEntry, PtyReadResult,
     RuntimeAdapter, RuntimeError,
 };
-use envd::{self as protocol, Env, ExecRequest, InitRequest, Request, Response};
+use envd::{self as protocol, Env, ExecRequest, InitNetwork, InitRequest, PtyCreateRequest, Request,
+    Response, WriteFileRequest};
+use uuid::Uuid;
 
 /// CIDs 0–2 are reserved (hypervisor, reserved, host); guests start at 3.
 const FIRST_GUEST_CID: u32 = 3;
@@ -35,6 +41,10 @@ const FIRST_GUEST_CID: u32 = 3;
 const BOOT_DEADLINE: Duration = Duration::from_secs(10);
 /// Firecracker refuses to start a microVM below this size.
 const MIN_MEM_MB: u64 = 128;
+/// Fixed guest MAC; every sandbox has its own tap so collisions are impossible.
+const GUEST_MAC: &str = "06:00:AC:10:00:02";
+/// Largest PTY chunk sent per frame.
+const PTY_CHUNK: usize = 64 * 1024;
 
 const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=-1 pci=off root=/dev/vda rw quiet init=/usr/local/bin/envd";
 
@@ -43,6 +53,9 @@ pub struct FirecrackerAdapter {
     kernel: PathBuf,
     template_dir: PathBuf,
     state_dir: PathBuf,
+    egress: AsyncMutex<HashMap<String, EgressHandle>>,
+    egress_manager: std::sync::Arc<EgressManager>,
+    ptys: AsyncMutex<HashMap<String, PtySession>>,
     next_cid: AtomicU32,
     vms: AsyncMutex<HashMap<String, VmHandle>>,
 }
@@ -55,6 +68,26 @@ struct VmHandle {
     uds_path: PathBuf,
     /// Resolves to the firecracker process exit code once it has exited.
     exit: watch::Receiver<Option<i32>>,
+}
+
+/// State shared between the PTY reader task and the adapter: the reader
+/// fills the buffer, `pty_read` drains it.
+#[derive(Clone)]
+struct PtyShared {
+    sandbox_id: String,
+    buffer: std::sync::Arc<AsyncMutex<VecDeque<Vec<u8>>>>,
+    notify: std::sync::Arc<Notify>,
+    closed: std::sync::Arc<AtomicBool>,
+    exit_code: std::sync::Arc<AtomicI32>,
+}
+
+/// One live PTY: the vsock connection is the terminal. Only the adapter side
+/// holds the writer, so dropping (or shutting down) it is what tells envd the
+/// terminal is gone.
+#[derive(Clone)]
+struct PtySession {
+    shared: PtyShared,
+    writer: std::sync::Arc<AsyncMutex<OwnedWriteHalf>>,
 }
 
 impl FirecrackerAdapter {
@@ -84,6 +117,9 @@ impl FirecrackerAdapter {
             kernel,
             template_dir,
             state_dir,
+            egress: AsyncMutex::new(HashMap::new()),
+            egress_manager: std::sync::Arc::new(EgressManager::new()),
+            ptys: AsyncMutex::new(HashMap::new()),
             next_cid: AtomicU32::new(FIRST_GUEST_CID),
             vms: AsyncMutex::new(HashMap::new()),
         })
@@ -114,10 +150,36 @@ impl FirecrackerAdapter {
             .ok_or_else(|| RuntimeError::Internal(format!("sandbox not running: {sandbox_id}")))
     }
 
+    async fn pty(&self, sandbox_id: &str, pty_id: &str) -> Result<PtySession, RuntimeError> {
+        let session = self
+            .ptys
+            .lock()
+            .await
+            .get(pty_id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::Internal(format!("PTY not found: {pty_id}")))?;
+        if session.shared.sandbox_id != sandbox_id {
+            return Err(RuntimeError::Internal(format!(
+                "PTY {pty_id} does not belong to sandbox {sandbox_id}"
+            )));
+        }
+        Ok(session)
+    }
+
+    /// Shuts the terminal down: FIN to envd (which kills the child's process
+    /// group), then wake any pending `pty_read` with `closed`.
+    async fn shutdown_pty(session: &PtySession) {
+        {
+            let mut writer = session.writer.lock().await;
+            let _ = writer.shutdown().await;
+        }
+        finish_pty(&session.shared);
+    }
+
     /// init_envd connects over vsock until envd accepts the `Init` message.
     /// Connections made before the guest is up are dropped by Firecracker,
     /// so this is a bounded retry loop.
-    async fn init_envd(&self, handle: &VmHandle, env: Env, hostname: &str) -> Result<(), RuntimeError> {
+    async fn init_envd(&self, handle: &VmHandle, init: InitRequest) -> Result<(), RuntimeError> {
         let deadline = Instant::now() + BOOT_DEADLINE;
         loop {
             if let Some(code) = *handle.exit.borrow() {
@@ -135,11 +197,7 @@ impl FirecrackerAdapter {
 
             match connect_envd(&handle.uds_path).await {
                 Ok(mut stream) => {
-                    let request = Request::Init(InitRequest {
-                        env: env.clone(),
-                        hostname: hostname.to_string(),
-                    });
-                    if write_ctrl(&mut stream, &request).await.is_err() {
+                    if write_ctrl(&mut stream, &Request::Init(init.clone())).await.is_err() {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
@@ -182,6 +240,26 @@ impl FirecrackerAdapter {
         }
     }
 
+    async fn stop_egress(&self, sandbox_id: &str) {
+        if let Some(handle) = self.egress.lock().await.remove(sandbox_id) {
+            handle.stop().await;
+        }
+    }
+
+    async fn close_sandbox_ptys(&self, sandbox_id: &str) {
+        let mut ptys = self.ptys.lock().await;
+        let ids: Vec<String> = ptys
+            .iter()
+            .filter(|(_, session)| session.shared.sandbox_id == sandbox_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let removed: Vec<PtySession> = ids.iter().filter_map(|id| ptys.remove(id)).collect();
+        drop(ptys);
+        for session in removed {
+            Self::shutdown_pty(&session).await;
+        }
+    }
+
     async fn set_vm_state(&self, handle: &VmHandle, state: &str) -> Result<(), RuntimeError> {
         let body = format!("{{\"state\":\"{state}\"}}");
         let (code, text) = fc_api(&handle.api_sock, "PATCH", "/vm", &body).await?;
@@ -202,6 +280,7 @@ impl FirecrackerAdapter {
         handle: &VmHandle,
         req: &CreateRequest,
         rootfs: &Path,
+        tap: &str,
     ) -> Result<(), RuntimeError> {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !handle.api_sock.exists() {
@@ -259,6 +338,16 @@ impl FirecrackerAdapter {
         .await?;
         self.fc_put(
             sock,
+            "/network-interfaces/eth0",
+            &FcNetworkInterface {
+                iface_id: "eth0".to_string(),
+                guest_mac: GUEST_MAC.to_string(),
+                host_dev_name: tap.to_string(),
+            },
+        )
+        .await?;
+        self.fc_put(
+            sock,
             "/vsock",
             &FcVsock {
                 guest_cid: self.next_cid.fetch_add(1, Ordering::Relaxed),
@@ -290,6 +379,38 @@ impl FirecrackerAdapter {
                 "firecracker PUT {path} returned HTTP {code}: {}",
                 text.trim()
             )))
+        }
+    }
+
+    /// Runs one request/response exchange on a fresh vsock connection and
+    /// returns the stream positioned after the first control reply.
+    async fn request(&self, sandbox_id: &str, request: &Request) -> Result<UnixStream, RuntimeError> {
+        let handle = self.vm(sandbox_id).await?;
+        let mut stream = connect_envd(&handle.uds_path).await?;
+        write_ctrl(&mut stream, request).await?;
+        Ok(stream)
+    }
+
+    /// Reads frames until a control reply arrives; file data frames are
+    /// appended to `sink`.
+    async fn collect_until_reply(
+        &self,
+        stream: &mut UnixStream,
+        sink: &mut Vec<u8>,
+    ) -> Result<Response, RuntimeError> {
+        loop {
+            match read_frame(stream).await? {
+                (protocol::FRAME_FILE_DATA, data) => sink.extend_from_slice(&data),
+                (protocol::FRAME_CTRL, payload) => {
+                    return serde_json::from_slice(&payload)
+                        .map_err(|err| RuntimeError::Internal(format!("decode envd response: {err}")))
+                }
+                (kind, _) => {
+                    return Err(RuntimeError::Internal(format!(
+                        "unexpected envd frame kind {kind}"
+                    )))
+                }
+            }
         }
     }
 }
@@ -331,20 +452,29 @@ async fn connect_envd(uds_path: &Path) -> Result<UnixStream, RuntimeError> {
     Ok(stream)
 }
 
-async fn read_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), RuntimeError> {
+async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u8, Vec<u8>), RuntimeError> {
     let mut header = [0u8; 5];
-    stream.read_exact(&mut header).await?;
+    reader.read_exact(&mut header).await?;
     let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
     if len > protocol::MAX_FRAME_BYTES {
         return Err(RuntimeError::Internal("envd frame too large".to_string()));
     }
     let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).await?;
+    reader.read_exact(&mut payload).await?;
     Ok((header[4], payload))
 }
 
-async fn read_response(stream: &mut UnixStream) -> Result<Response, RuntimeError> {
-    let (kind, payload) = read_frame(stream).await?;
+async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, kind: u8, payload: &[u8]) -> Result<(), RuntimeError> {
+    writer
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .await?;
+    writer.write_all(&[kind]).await?;
+    writer.write_all(payload).await?;
+    Ok(())
+}
+
+async fn read_response<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Response, RuntimeError> {
+    let (kind, payload) = read_frame(reader).await?;
     if kind != protocol::FRAME_CTRL {
         return Err(RuntimeError::Internal(format!(
             "expected control frame from envd, got kind {kind}"
@@ -354,16 +484,62 @@ async fn read_response(stream: &mut UnixStream) -> Result<Response, RuntimeError
         .map_err(|err| RuntimeError::Internal(format!("decode envd response: {err}")))
 }
 
-/// Async counterpart of `envd::write_ctrl` for tokio's UnixStream.
-async fn write_ctrl<M: Serialize>(stream: &mut UnixStream, message: &M) -> Result<(), RuntimeError> {
+/// Async counterpart of `envd::write_ctrl` for tokio streams.
+async fn write_ctrl<W: AsyncWrite + Unpin, M: Serialize>(
+    writer: &mut W,
+    message: &M,
+) -> Result<(), RuntimeError> {
     let payload = serde_json::to_vec(message)
         .map_err(|err| RuntimeError::Internal(format!("encode envd request: {err}")))?;
-    stream
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .await?;
-    stream.write_all(&[protocol::FRAME_CTRL]).await?;
-    stream.write_all(&payload).await?;
-    Ok(())
+    write_frame(writer, protocol::FRAME_CTRL, &payload).await
+}
+
+/// Parses a control payload that has already been read.
+fn parse_response<M: DeserializeOwned>(payload: &[u8]) -> Result<M, RuntimeError> {
+    serde_json::from_slice(payload).map_err(|err| RuntimeError::Internal(format!("decode envd response: {err}")))
+}
+
+fn finish_pty(shared: &PtyShared) {
+    shared.closed.store(true, Ordering::SeqCst);
+    shared.notify.notify_waiters();
+}
+
+fn spawn_pty_reader(shared: PtyShared, mut reader: OwnedReadHalf) {
+    tokio::spawn(async move {
+        loop {
+            match read_frame(&mut reader).await {
+                Ok((protocol::FRAME_PTY_DATA, data)) => {
+                    shared.buffer.lock().await.push_back(data);
+                    shared.notify.notify_one();
+                }
+                Ok((protocol::FRAME_CTRL, payload)) => match parse_response::<Response>(&payload) {
+                    Ok(Response::Exited { exit_code, .. }) => {
+                        shared.exit_code.store(exit_code, Ordering::SeqCst);
+                        finish_pty(&shared);
+                        break;
+                    }
+                    Ok(Response::Error { message }) => {
+                        tracing::warn!(pty = %shared.sandbox_id, error = %message, "envd pty failed");
+                        shared.exit_code.store(-1, Ordering::SeqCst);
+                        finish_pty(&shared);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(error = %err, "ignoring malformed envd pty frame");
+                    }
+                },
+                Ok(_) => {}
+                Err(err) => {
+                    if !shared.closed.load(Ordering::SeqCst) {
+                        tracing::debug!(error = %err, "envd pty connection closed");
+                    }
+                    finish_pty(&shared);
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// fc_api is the minimal HTTP/1.1 client Firecracker's API socket needs. It
@@ -402,7 +578,8 @@ async fn fc_api(sock: &Path, method: &str, path: &str, body: &str) -> Result<(u1
             .lines()
             .find_map(|line| {
                 let (name, value) = line.split_once(':')?;
-                name.trim().eq_ignore_ascii_case("content-length")
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
                     .then(|| value.trim().parse::<usize>().ok())
                     .flatten()
             })
@@ -452,18 +629,25 @@ fn base_env(req: &CreateRequest) -> Env {
     env
 }
 
+/// Adds the proxy variables a gVisor sandbox gets from its OCI spec, so code
+/// inside the sandbox uses the egress proxy transparently.
+fn apply_proxy_env(env: &mut Env, proxy_url: &str) {
+    if proxy_url.is_empty() {
+        return;
+    }
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        env.insert(key.to_string(), proxy_url.to_string());
+    }
+    env.insert("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string());
+    env.insert("no_proxy".to_string(), "127.0.0.1,localhost".to_string());
+}
+
 #[async_trait]
 impl RuntimeAdapter for FirecrackerAdapter {
     async fn create(&self, req: CreateRequest) -> Result<CreateResponse, RuntimeError> {
         let started = Instant::now();
         validate_id(&req.sandbox_id)?;
         validate_id(&req.template_id)?;
-        if req.network_policy.is_some() {
-            tracing::warn!(
-                sandbox_id = %req.sandbox_id,
-                "network_policy is ignored by the firecracker runtime until FC-2"
-            );
-        }
 
         let template_image = self.template_dir.join(&req.template_id).join("rootfs.ext4");
         if !template_image.is_file() {
@@ -473,6 +657,20 @@ impl RuntimeAdapter for FirecrackerAdapter {
                 template_image.display()
             )));
         }
+
+        // Same per-sandbox network as the gVisor path: netns + veth + egress
+        // proxy, plus a tap for the microVM.
+        let policy = req.network_policy.clone().unwrap_or_default();
+        let egress = self.egress_manager.start(&req.sandbox_id, policy).await?;
+        let tap = match egress.attach_tap().await {
+            Ok(tap) => tap,
+            Err(err) => {
+                egress.stop().await;
+                return Err(err);
+            }
+        };
+        let proxy_url = egress.proxy_url.clone();
+        let netns_pid = egress.netns_pid;
 
         let dir = self.state_dir.join(&req.sandbox_id);
         if dir.exists() {
@@ -500,6 +698,7 @@ impl RuntimeAdapter for FirecrackerAdapter {
             .await
             .map_err(|err| RuntimeError::Internal(format!("run cp: {err}")))?;
         if !copy.status.success() {
+            egress.stop().await;
             let _ = std::fs::remove_dir_all(&dir);
             return Err(RuntimeError::Internal(format!(
                 "rootfs copy failed: {}",
@@ -518,6 +717,7 @@ impl RuntimeAdapter for FirecrackerAdapter {
         {
             Ok(log) => log,
             Err(err) => {
+                egress.stop().await;
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(RuntimeError::Internal(format!("open firecracker log: {err}")));
             }
@@ -527,28 +727,39 @@ impl RuntimeAdapter for FirecrackerAdapter {
         let log_stdout = match log.try_clone() {
             Ok(log) => log,
             Err(err) => {
+                egress.stop().await;
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(RuntimeError::Internal(format!("clone firecracker log: {err}")));
             }
         };
 
-        // Start the VMM unconfigured and drive it through the API. Besides
-        // keeping console.log separate from the VMM log, this is the path
-        // snapshot restore (FC-3) has to take anyway.
-        let mut child = Command::new(&self.firecracker)
+        // Start the VMM unconfigured inside the sandbox netns and drive it
+        // through the API. Besides keeping console.log separate from the VMM
+        // log, this is the path snapshot restore (FC-3) has to take anyway.
+        let spawned = Command::new("nsenter")
+            .arg(format!("--net=/proc/{netns_pid}/ns/net"))
+            .arg(&self.firecracker)
             .arg("--api-sock")
             .arg(&api_sock)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_stdout))
             .stderr(Stdio::from(log))
-            .spawn()
-            .map_err(|err| {
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(err) => {
+                egress.stop().await;
                 let _ = std::fs::remove_dir_all(&dir);
-                RuntimeError::Internal(format!("spawn {}: {err}", self.firecracker.display()))
-            })?;
+                return Err(RuntimeError::Internal(format!(
+                    "spawn {}: {err}",
+                    self.firecracker.display()
+                )));
+            }
+        };
         let pid = match child.id() {
             Some(pid) => pid,
             None => {
+                egress.stop().await;
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(RuntimeError::Internal(
                     "firecracker spawned without a pid".to_string(),
@@ -574,17 +785,26 @@ impl RuntimeAdapter for FirecrackerAdapter {
             exit: exit_rx,
         };
 
-        if let Err(err) = self.configure_and_start(&handle, &req, &rootfs).await {
+        if let Err(err) = self.configure_and_start(&handle, &req, &rootfs, &tap.tap).await {
             self.terminate(&handle).await;
+            egress.stop().await;
             let _ = std::fs::remove_dir_all(&dir);
             return Err(err);
         }
 
-        if let Err(err) = self
-            .init_envd(&handle, base_env(&req), &req.sandbox_id)
-            .await
-        {
+        let mut env = base_env(&req);
+        apply_proxy_env(&mut env, &proxy_url);
+        let init = InitRequest {
+            env,
+            hostname: req.sandbox_id.clone(),
+            network: Some(InitNetwork {
+                addr: tap.guest_cidr.clone(),
+                gateway: tap.gateway.to_string(),
+            }),
+        };
+        if let Err(err) = self.init_envd(&handle, init).await {
             self.terminate(&handle).await;
+            egress.stop().await;
             let _ = std::fs::remove_dir_all(&dir);
             return Err(err);
         }
@@ -593,20 +813,23 @@ impl RuntimeAdapter for FirecrackerAdapter {
             .lock()
             .await
             .insert(req.sandbox_id.clone(), handle);
+        self.egress
+            .lock()
+            .await
+            .insert(req.sandbox_id.clone(), egress);
 
         tracing::info!(
             sandbox_id = %req.sandbox_id,
             template = %req.template_id,
             pid,
+            guest_ip = %tap.guest_ip,
             ready_ms = started.elapsed().as_millis() as u64,
             "firecracker sandbox started"
         );
 
-        // FC-1 has no guest network; FC-2 replaces this with the veth peer IP
-        // and the egress proxy URL, as the gVisor adapter does.
         Ok(CreateResponse {
-            sandbox_ip: "127.0.0.1".to_string(),
-            proxy_url: None,
+            sandbox_ip: tap.guest_ip.to_string(),
+            proxy_url: Some(proxy_url),
         })
     }
 
@@ -636,8 +859,7 @@ impl RuntimeAdapter for FirecrackerAdapter {
                     (protocol::FRAME_STDOUT, data) => stdout.extend_from_slice(&data),
                     (protocol::FRAME_STDERR, data) => stderr.extend_from_slice(&data),
                     (protocol::FRAME_CTRL, payload) => {
-                        let response: Response = serde_json::from_slice(&payload)
-                            .map_err(|err| RuntimeError::Internal(format!("decode envd response: {err}")))?;
+                        let response: Response = parse_response(&payload)?;
                         match response {
                             Response::Exited { exit_code, signal } => {
                                 if let Some(signal) = signal {
@@ -656,6 +878,11 @@ impl RuntimeAdapter for FirecrackerAdapter {
                                 return Err(RuntimeError::Internal(message));
                             }
                             Response::Started { .. } | Response::InitAck | Response::Pong => {}
+                            other => {
+                                return Err(RuntimeError::Internal(format!(
+                                    "unexpected envd reply during exec: {other:?}"
+                                )))
+                            }
                         }
                     }
                     (kind, _) => {
@@ -685,10 +912,12 @@ impl RuntimeAdapter for FirecrackerAdapter {
     }
 
     async fn delete(&self, sandbox_id: &str) -> Result<(), RuntimeError> {
+        self.close_sandbox_ptys(sandbox_id).await;
         let handle = self.vms.lock().await.remove(sandbox_id);
         if let Some(handle) = handle {
             self.terminate(&handle).await;
         }
+        self.stop_egress(sandbox_id).await;
         // Also cleans up after a create that failed half-way.
         let dir = self.state_dir.join(sandbox_id);
         if dir.exists() {
@@ -705,94 +934,247 @@ impl RuntimeAdapter for FirecrackerAdapter {
         let code = exit
             .wait_for(|code| code.is_some())
             .await
+            .map(|code| (*code).unwrap_or(-1))
             .map_err(|_| RuntimeError::Internal("firecracker exit watcher closed".to_string()))?;
-        Ok((*code).unwrap_or(-1))
+        // The VM is gone, so its netns/veth/tap can go too.
+        self.close_sandbox_ptys(sandbox_id).await;
+        self.stop_egress(sandbox_id).await;
+        Ok(code)
     }
 
-    async fn read_file(&self, _sandbox_id: &str, path: &str) -> Result<Vec<u8>, RuntimeError> {
+    async fn read_file(&self, sandbox_id: &str, path: &str) -> Result<Vec<u8>, RuntimeError> {
         validate_path(path)?;
-        Err(unsupported("read_file"))
+        let mut stream = self.request(sandbox_id, &Request::ReadFile { path: path.to_string() }).await?;
+        let mut data = Vec::new();
+        match self.collect_until_reply(&mut stream, &mut data).await? {
+            Response::Done => Ok(data),
+            Response::Error { message } => Err(RuntimeError::Internal(message)),
+            other => Err(RuntimeError::Internal(format!("unexpected envd reply: {other:?}"))),
+        }
     }
 
     async fn write_file(
         &self,
-        _sandbox_id: &str,
+        sandbox_id: &str,
         path: &str,
-        _content: &[u8],
-        _mode: u32,
+        content: &[u8],
+        mode: u32,
     ) -> Result<(), RuntimeError> {
         validate_path(path)?;
-        Err(unsupported("write_file"))
+        let mut stream = self
+            .request(
+                sandbox_id,
+                &Request::WriteFile(WriteFileRequest {
+                    path: path.to_string(),
+                    mode,
+                    size: content.len() as u64,
+                }),
+            )
+            .await?;
+        for chunk in content.chunks(PTY_CHUNK) {
+            write_frame(&mut stream, protocol::FRAME_FILE_DATA, chunk).await?;
+        }
+        let mut sink = Vec::new();
+        match self.collect_until_reply(&mut stream, &mut sink).await? {
+            Response::Done => Ok(()),
+            Response::Error { message } => Err(RuntimeError::Internal(message)),
+            other => Err(RuntimeError::Internal(format!("unexpected envd reply: {other:?}"))),
+        }
     }
 
     async fn list_files(
         &self,
-        _sandbox_id: &str,
+        sandbox_id: &str,
         path: &str,
-        _recursive: bool,
+        recursive: bool,
     ) -> Result<Vec<FileEntry>, RuntimeError> {
         validate_path(path)?;
-        Err(unsupported("list_files"))
+        let mut stream = self
+            .request(
+                sandbox_id,
+                &Request::ListFiles {
+                    path: path.to_string(),
+                    recursive,
+                },
+            )
+            .await?;
+        let mut sink = Vec::new();
+        match self.collect_until_reply(&mut stream, &mut sink).await? {
+            Response::FileList { entries } => Ok(entries
+                .into_iter()
+                .map(|entry| FileEntry {
+                    path: entry.path,
+                    is_dir: entry.is_dir,
+                    size: entry.size,
+                })
+                .collect()),
+            Response::Error { message } => Err(RuntimeError::Internal(message)),
+            other => Err(RuntimeError::Internal(format!("unexpected envd reply: {other:?}"))),
+        }
     }
 
     async fn delete_file(
         &self,
-        _sandbox_id: &str,
+        sandbox_id: &str,
         path: &str,
-        _recursive: bool,
+        recursive: bool,
     ) -> Result<(), RuntimeError> {
         validate_path(path)?;
-        Err(unsupported("delete_file"))
+        if path == "/" {
+            return Err(RuntimeError::Internal("refusing to delete /".to_string()));
+        }
+        let mut stream = self
+            .request(
+                sandbox_id,
+                &Request::DeleteFile {
+                    path: path.to_string(),
+                    recursive,
+                },
+            )
+            .await?;
+        let mut sink = Vec::new();
+        match self.collect_until_reply(&mut stream, &mut sink).await? {
+            Response::Done => Ok(()),
+            Response::Error { message } => Err(RuntimeError::Internal(message)),
+            other => Err(RuntimeError::Internal(format!("unexpected envd reply: {other:?}"))),
+        }
     }
 
     async fn pty_create(
         &self,
-        _sandbox_id: &str,
-        _command: &[String],
-        _env: &HashMap<String, String>,
-        _rows: u16,
-        _cols: u16,
+        sandbox_id: &str,
+        command: &[String],
+        env: &HashMap<String, String>,
+        rows: u16,
+        cols: u16,
     ) -> Result<String, RuntimeError> {
-        Err(unsupported("pty"))
+        if command.is_empty() {
+            return Err(RuntimeError::Internal("empty command".to_string()));
+        }
+        let handle = self.vm(sandbox_id).await?;
+        let mut stream = connect_envd(&handle.uds_path).await?;
+        write_ctrl(
+            &mut stream,
+            &Request::PtyCreate(PtyCreateRequest {
+                command: command.to_vec(),
+                env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                rows,
+                cols,
+            }),
+        )
+        .await?;
+        // The ack is the last plain control reply on this connection; after it
+        // the socket is the terminal.
+        match read_response(&mut stream).await? {
+            Response::PtyCreated => {}
+            Response::Error { message } => return Err(RuntimeError::Internal(message)),
+            other => {
+                return Err(RuntimeError::Internal(format!(
+                    "unexpected envd reply to PtyCreate: {other:?}"
+                )))
+            }
+        }
+
+        let pty_id = format!("pty-{}", Uuid::new_v4());
+        let (reader, writer) = stream.into_split();
+        let shared = PtyShared {
+            sandbox_id: sandbox_id.to_string(),
+            buffer: std::sync::Arc::new(AsyncMutex::new(VecDeque::new())),
+            notify: std::sync::Arc::new(Notify::new()),
+            closed: std::sync::Arc::new(AtomicBool::new(false)),
+            exit_code: std::sync::Arc::new(AtomicI32::new(0)),
+        };
+        // Only the shared half goes to the reader task; the writer stays with
+        // the session so a close can still send the FIN.
+        spawn_pty_reader(shared.clone(), reader);
+        let session = PtySession {
+            shared,
+            writer: std::sync::Arc::new(AsyncMutex::new(writer)),
+        };
+        self.ptys.lock().await.insert(pty_id.clone(), session);
+        Ok(pty_id)
     }
 
     async fn pty_read(
         &self,
-        _sandbox_id: &str,
-        _pty_id: &str,
-        _timeout: Duration,
+        sandbox_id: &str,
+        pty_id: &str,
+        timeout: Duration,
     ) -> Result<PtyReadResult, RuntimeError> {
-        Err(unsupported("pty"))
+        let session = self.pty(sandbox_id, pty_id).await?;
+        let shared = session.shared.clone();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(chunk) = shared.buffer.lock().await.pop_front() {
+                return Ok(PtyReadResult {
+                    data: chunk,
+                    closed: false,
+                    exit_code: 0,
+                });
+            }
+            if shared.closed.load(Ordering::SeqCst) {
+                return Ok(PtyReadResult {
+                    data: Vec::new(),
+                    closed: true,
+                    exit_code: shared.exit_code.load(Ordering::SeqCst),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(PtyReadResult {
+                    data: Vec::new(),
+                    closed: false,
+                    exit_code: 0,
+                });
+            }
+            let _ = tokio::time::timeout(remaining, shared.notify.notified()).await;
+        }
     }
 
     async fn pty_write(
         &self,
-        _sandbox_id: &str,
-        _pty_id: &str,
-        _data: &[u8],
+        sandbox_id: &str,
+        pty_id: &str,
+        data: &[u8],
     ) -> Result<(), RuntimeError> {
-        Err(unsupported("pty"))
+        let session = self.pty(sandbox_id, pty_id).await?;
+        let mut writer = session.writer.lock().await;
+        for chunk in data.chunks(PTY_CHUNK) {
+            write_frame(&mut *writer, protocol::FRAME_PTY_DATA, chunk).await?;
+        }
+        Ok(())
     }
 
     async fn pty_resize(
         &self,
-        _sandbox_id: &str,
-        _pty_id: &str,
-        _rows: u16,
-        _cols: u16,
+        sandbox_id: &str,
+        pty_id: &str,
+        rows: u16,
+        cols: u16,
     ) -> Result<(), RuntimeError> {
-        Err(unsupported("pty"))
+        let session = self.pty(sandbox_id, pty_id).await?;
+        let mut writer = session.writer.lock().await;
+        write_ctrl(&mut *writer, &Request::PtyResize { rows, cols }).await
     }
 
-    async fn pty_close(&self, _sandbox_id: &str, _pty_id: &str) -> Result<(), RuntimeError> {
-        Err(unsupported("pty"))
+    async fn pty_close(&self, sandbox_id: &str, pty_id: &str) -> Result<(), RuntimeError> {
+        let session = {
+            let mut sessions = self.ptys.lock().await;
+            match sessions.get(pty_id).cloned() {
+                Some(session) if session.shared.sandbox_id == sandbox_id => sessions.remove(pty_id),
+                Some(_) => {
+                    return Err(RuntimeError::Internal(format!(
+                        "PTY {pty_id} does not belong to sandbox {sandbox_id}"
+                    )))
+                }
+                None => return Err(RuntimeError::Internal(format!("PTY not found: {pty_id}"))),
+            }
+        };
+        if let Some(session) = session {
+            Self::shutdown_pty(&session).await;
+        }
+        Ok(())
     }
-}
-
-fn unsupported(what: &str) -> RuntimeError {
-    RuntimeError::Internal(format!(
-        "{what} is not supported by the firecracker runtime yet (FC-2)"
-    ))
 }
 
 #[derive(Serialize)]
@@ -822,6 +1204,16 @@ struct FcMachineConfig {
     #[serde(rename = "mem_size_mib")]
     mem_size_mib: u64,
     smt: bool,
+}
+
+#[derive(Serialize)]
+struct FcNetworkInterface {
+    #[serde(rename = "iface_id")]
+    iface_id: String,
+    #[serde(rename = "guest_mac")]
+    guest_mac: String,
+    #[serde(rename = "host_dev_name")]
+    host_dev_name: String,
 }
 
 #[derive(Serialize)]
@@ -873,6 +1265,19 @@ mod tests {
     }
 
     #[test]
+    fn proxy_env_matches_the_gvisor_spec() {
+        let mut env = Env::new();
+        apply_proxy_env(&mut env, "http://10.200.0.1:3128");
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            assert_eq!(env[key], "http://10.200.0.1:3128");
+        }
+        assert_eq!(env["NO_PROXY"], "127.0.0.1,localhost");
+        let mut empty = Env::new();
+        apply_proxy_env(&mut empty, "");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
     fn requests_use_firecracker_field_names() {
         let boot = serde_json::to_value(FcBootSource {
             kernel_image_path: "/k".into(),
@@ -904,6 +1309,16 @@ mod tests {
         .unwrap();
         assert_eq!(drive["path_on_host"], "/r.ext4");
         assert_eq!(drive["is_root_device"], true);
+
+        let nic = serde_json::to_value(FcNetworkInterface {
+            iface_id: "eth0".into(),
+            guest_mac: GUEST_MAC.into(),
+            host_dev_name: "tap-xsbx-7".into(),
+        })
+        .unwrap();
+        assert_eq!(nic["iface_id"], "eth0");
+        assert_eq!(nic["guest_mac"], GUEST_MAC);
+        assert_eq!(nic["host_dev_name"], "tap-xsbx-7");
 
         let vsock = serde_json::to_value(FcVsock {
             guest_cid: 3,

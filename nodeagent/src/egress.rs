@@ -194,6 +194,8 @@ impl EgressManager {
 
         Ok(EgressHandle {
             host_if,
+            peer_if,
+            host_ip,
             peer_ip,
             proxy_url: format!("http://{host_ip}:{PROXY_PORT}"),
             netns_pid,
@@ -207,6 +209,8 @@ impl EgressManager {
 
 pub struct EgressHandle {
     pub host_if: String,
+    pub peer_if: String,
+    pub host_ip: Ipv4Addr,
     pub peer_ip: Ipv4Addr,
     pub proxy_url: String,
     pub netns_pid: u32,
@@ -216,7 +220,86 @@ pub struct EgressHandle {
     subnet: u8,
 }
 
+/// A tap device attached to the sandbox netns for a microVM's virtio NIC.
+pub struct TapHandle {
+    pub tap: String,
+    /// CIDR the guest configures on its first NIC.
+    pub guest_cidr: String,
+    pub guest_ip: Ipv4Addr,
+    pub gateway: Ipv4Addr,
+}
+
 impl EgressHandle {
+    /// attach_tap turns the sandbox netns into a router between a tap device
+    /// (the microVM's eth0) and the host veth, so the guest reaches the egress
+    /// proxy and the host reaches the guest on the same /24 as a gVisor
+    /// sandbox. The guest takes `10.200.<subnet>.3`; the netns answers ARP for
+    /// the gateway on the tap and for the guest on the veth. Egress from the
+    /// guest is enforced in the FORWARD chain: only the proxy port and replies
+    /// to host-initiated connections pass.
+    pub async fn attach_tap(&self) -> Result<TapHandle, RuntimeError> {
+        let netns = format!("--net=/proc/{}/ns/net", self.netns_pid);
+        let tap = format!("tap-xsbx-{}", self.subnet);
+        let guest_ip = Ipv4Addr::new(10, 200, self.subnet, 3);
+        let gateway = self.host_ip;
+        let guest = guest_ip.to_string();
+        let gw = gateway.to_string();
+        let guest_route = format!("{guest}/32");
+        let proxy_port = PROXY_PORT.to_string();
+        ns(&netns, &["ip", "tuntap", "add", "mode", "tap", "dev", &tap], "create tap").await?;
+        ns(&netns, &["ip", "link", "set", &tap, "up"], "bring up tap").await?;
+        // Without this the connected /24 route on the veth would claim the
+        // guest's address and proxy ARP on the veth would stay silent.
+        ns(&netns, &["ip", "route", "add", &guest_route, "dev", &tap], "route guest via tap").await?;
+        ns(
+            &netns,
+            &["sysctl", "-qw", "net.ipv4.ip_forward=1", "net.ipv4.conf.all.proxy_arp=1"],
+            "enable forwarding and proxy ARP",
+        )
+        .await?;
+
+        ns(&netns, &["iptables", "-P", "FORWARD", "DROP"], "lock down netns forwarding").await?;
+        // Replies to host-initiated connections (the client proxy talking to a
+        // sandbox service) ride on conntrack state when it is available.
+        if ns(
+            &netns,
+            &["iptables", "-A", "FORWARD", "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+            "allow established",
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                sandbox_subnet = self.subnet,
+                "conntrack match unavailable; replies to host-initiated connections may be dropped"
+            );
+        }
+        ns(
+            &netns,
+            &[
+                "iptables", "-A", "FORWARD", "-i", &tap, "-o", &self.peer_if, "-d", &gw, "-p", "tcp",
+                "--dport", &proxy_port, "-j", "ACCEPT",
+            ],
+            "allow guest to reach the egress proxy",
+        )
+        .await?;
+        // The host veth is the only way in; anything from it goes to the guest.
+        ns(
+            &netns,
+            &["iptables", "-A", "FORWARD", "-i", &self.peer_if, "-o", &tap, "-j", "ACCEPT"],
+            "allow host to reach the guest",
+        )
+        .await?;
+
+        tracing::info!(tap = %tap, guest_ip = %guest_ip, gateway = %gateway, "tap attached to sandbox netns");
+        Ok(TapHandle {
+            tap,
+            guest_cidr: format!("{guest}/24"),
+            guest_ip,
+            gateway,
+        })
+    }
+
     pub async fn stop(mut self) {
         self.proxy_task.abort();
         let _ = self.netns_child.kill().await;
@@ -391,6 +474,13 @@ async fn setup_netns(
     .await;
 
     Ok(())
+}
+
+/// Runs a command inside the sandbox netns held by the `unshare` process.
+async fn ns(netns: &str, args: &[&str], what: &str) -> Result<(), RuntimeError> {
+    let mut full = vec![netns];
+    full.extend_from_slice(args);
+    run_args("nsenter", &full, what).await
 }
 
 async fn run_args(program: &str, args: &[&str], what: &str) -> Result<(), RuntimeError> {

@@ -202,11 +202,13 @@ layer or `--overlay-mode none` to fall back to copying the rootfs.
 ### Firecracker runtime (FC-1)
 
 `--runtime firecracker` boots a real microVM per sandbox (needs `/dev/kvm`,
-Firecracker >= 1.16.2, `mkfs.ext4`). Commands run through `envd`, a static
-PID 1 daemon inside the guest that listens on virtio-vsock; the node agent
-connects over Firecracker's vsock UDS. FC-1 covers create / exec / pause /
-resume / delete with loopback-only networking; files, PTY and egress arrive
-with FC-2. Design: [`docs/exec-envd.md`](docs/exec-envd.md).
+`/dev/net/tun`, Firecracker >= 1.16.2, `mkfs.ext4`). Commands run through
+`envd`, a static PID 1 daemon inside the guest that listens on virtio-vsock;
+the node agent connects over Firecracker's vsock UDS. The sandbox sits on the
+same per-sandbox network as a gVisor sandbox (netns + veth + egress proxy,
+plus a tap for the microVM), so `sandbox_ip`, `proxy_url`, network policies
+and the client proxy behave identically. Files and PTYs go through envd too.
+Design: [`docs/exec-envd.md`](docs/exec-envd.md).
 
 ```bash
 make e2e-firecracker
@@ -215,8 +217,11 @@ make e2e-firecracker
 The e2e installs Firecracker v1.16.2 and the guest kernel into `bin/`, builds
 `envd` for musl, packs the Alpine template into an ext4 image, and asserts
 guest kernel, PID 1 = envd, exec output/exit codes, timeout cancellation,
-pause/resume, rootfs isolation and cleanup. A create (boot to envd ready)
-takes about 0.7 s on a KVM host.
+egress allowed/denied/direct-blocked through the proxy, host-to-guest
+ingress, the Files API, PTYs (resize, exit code, close kills), pause/resume
+with a live shell, rootfs isolation, exited-sandbox reporting and cleanup.
+A create (boot to envd ready, network included) takes about 0.9 s on a KVM
+host.
 
 ## HTTP API
 
